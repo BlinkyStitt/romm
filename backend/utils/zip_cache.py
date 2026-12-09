@@ -20,6 +20,7 @@ from config import LIBRARY_BASE_PATH, ZIP_CACHE_PATH
 from logger.formatter import highlight as hl
 from logger.logger import log
 from utils.filesystem import SERVED_FILE_MODE
+from utils.m3u import playlist_lines
 
 if TYPE_CHECKING:
     from models.rom import RomFile
@@ -31,6 +32,7 @@ DEFAULT_TTL_HOURS = 48
 LARGE_ZIP_TTL_HOURS = 12
 BULK_CACHE_MAX_ROMS = 100
 BULK_NAMESPACE_PREFIX = "bulk"
+MAX_STANDALONE_PLAYLIST_BYTES = 64 * 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,19 +54,72 @@ class ZipFileEntry:
         )
 
 
+def standalone_chd_playlist(
+    full_path: str,
+) -> tuple[list[ZipFileEntry], bytes] | None:
+    """Build a flat, portable archive layout for a standalone CHD playlist."""
+    playlist = Path(LIBRARY_BASE_PATH, full_path)
+    disc_dir = Path(".discs", playlist.stem)
+    try:
+        parent = playlist.parent.resolve(strict=True)
+        playlist = parent / playlist.name
+        if playlist.is_symlink() or not playlist.is_file():
+            return None
+        if playlist.stat().st_size > MAX_STANDALONE_PLAYLIST_BYTES:
+            return None
+        lines = playlist_lines(playlist)
+        if not lines or len(set(lines)) < 2:
+            return None
+
+        entries = []
+        for line in dict.fromkeys(lines):
+            disc = Path(line)
+            if (
+                disc.parent != disc_dir
+                or disc.suffix.lower() != ".chd"
+                or line != disc.as_posix()
+                or disc.name.startswith((".", "#"))
+                or "\\" in line
+            ):
+                return None
+            path = parent / disc
+            # Linked discs could belong to another ROM with its own visibility.
+            if path.resolve(strict=True) != path:
+                return None
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            entries.append(
+                ZipFileEntry(
+                    download_name=disc.name,
+                    full_path=(Path(full_path).parent / disc).as_posix(),
+                    file_size_bytes=info.st_size,
+                    updated_at_epoch=info.st_mtime,
+                )
+            )
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    # Some importers match entries against basenames and copy them into one folder.
+    content = "".join(f"{Path(line).name}\n" for line in lines).encode()
+    return entries, content
+
+
 def get_cache_key(
     namespace: str,
     entries: list[ZipFileEntry],
     hidden_folder: bool = False,
+    m3u_content: bytes | None = None,
 ) -> str:
     """Deterministic cache key derived from content state."""
     parts = [
         namespace,
         str(hidden_folder),
-        str(max((e.updated_at_epoch for e in entries), default=0.0)),
     ]
+    if m3u_content is not None:
+        parts.append(hashlib.sha256(m3u_content).hexdigest())
     for e in sorted(entries, key=lambda x: x.download_name):
-        parts.append(f"{e.download_name}:{e.file_size_bytes}")
+        parts.append(f"{e.download_name}:{e.file_size_bytes}:{e.updated_at_epoch}")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:CACHE_KEY_LENGTH]
 
 
@@ -192,7 +247,7 @@ async def resolve_cached_zip(
     if not entries:
         return None
 
-    cache_key = get_cache_key(namespace, entries, hidden_folder)
+    cache_key = get_cache_key(namespace, entries, hidden_folder, m3u_content)
     if get_cached_zip(namespace, cache_key):
         return get_zip_redirect_path(namespace, cache_key)
 

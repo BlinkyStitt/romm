@@ -28,6 +28,7 @@ from utils.zip_cache import (
     get_ttl_hours,
     get_zip_redirect_path,
     resolve_cached_zip,
+    standalone_chd_playlist,
 )
 
 
@@ -40,6 +41,58 @@ def _entry(
         file_size_bytes=size,
         updated_at_epoch=epoch,
     )
+
+
+class TestStandaloneChdPlaylist:
+    @pytest.fixture
+    def playlist(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(zip_cache, "LIBRARY_BASE_PATH", str(tmp_path))
+        playlist = tmp_path / "roms/psx/Game.m3u"
+        discs = playlist.parent / ".discs/Game"
+        discs.mkdir(parents=True)
+        for name in ("Disc 1.chd", "Disc 2.chd"):
+            (discs / name).write_bytes(b"disc")
+        return playlist
+
+    def test_zip_uses_flat_playlist_in_disc_order(
+        self, playlist, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(zip_cache, "ZIP_CACHE_PATH", str(tmp_path / "cache"))
+        discs = [".discs/Game/Disc 2.chd", ".discs/Game/Disc 1.chd"]
+        content = "#EXTM3U\n" + "\n".join(discs) + "\n"
+        playlist.write_text(content)
+
+        result = standalone_chd_playlist("roms/psx/Game.m3u")
+        assert result is not None
+        entries, portable_playlist = result
+        key = get_cache_key("1", entries, m3u_content=portable_playlist)
+        path = build_cached_zip("1", entries, portable_playlist, "Game.m3u", key)
+
+        with ZipFile(path) as archive:
+            assert archive.namelist() == ["Disc 2.chd", "Disc 1.chd", "Game.m3u"]
+            assert archive.read("Game.m3u") == b"Disc 2.chd\nDisc 1.chd\n"
+            assert all(archive.read(Path(disc).name) == b"disc" for disc in discs)
+        assert playlist.read_text() == content
+        assert key != get_cache_key(
+            "1", entries, m3u_content=b"Disc 1.chd\nDisc 2.chd\n"
+        )
+
+    @pytest.mark.parametrize(
+        "entry",
+        ["other.chd", ".discs/Other/disc.chd", ".discs/Game/missing.chd"],
+    )
+    def test_incomplete_or_separate_game_stays_a_single_file(self, playlist, entry):
+        playlist.write_text(f".discs/Game/Disc 1.chd\n{entry}\n")
+
+        assert standalone_chd_playlist("roms/psx/Game.m3u") is None
+
+    def test_linked_disc_is_not_included(self, playlist):
+        other = playlist.with_name("Other.chd")
+        other.write_bytes(b"other game")
+        (playlist.parent / ".discs/Game/linked.chd").symlink_to(other)
+        playlist.write_text(".discs/Game/Disc 1.chd\n.discs/Game/linked.chd\n")
+
+        assert standalone_chd_playlist("roms/psx/Game.m3u") is None
 
 
 class TestGetCacheKey:
@@ -81,11 +134,11 @@ class TestGetCacheKey:
 
     def test_file_change_invalidates_cache(self):
         entries_v1 = [
-            _entry("disc1.chd", 500, epoch=1000.0),
+            _entry("disc1.chd", 500, epoch=3000.0),
             _entry("disc2.chd", 600, epoch=1000.0),
         ]
         entries_v2 = [
-            _entry("disc1.chd", 500, epoch=1000.0),
+            _entry("disc1.chd", 500, epoch=3000.0),
             _entry("disc2.chd", 600, epoch=2000.0),
         ]
         assert get_cache_key("1", entries_v1, False) != get_cache_key(

@@ -3,6 +3,7 @@ import re
 from base64 import b64decode
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 from urllib.parse import unquote
@@ -51,6 +52,7 @@ from models.rom import (
     compute_name_sort_key,
 )
 from models.user import User
+from utils import zip_cache
 from utils.validation import ValidationError
 
 MOCK_IGDB_ID = 11111
@@ -269,6 +271,51 @@ def test_download_multi_file_rom_content(
     assert "disc1.bin" in body
     assert "disc2.bin" in body
     assert f"{multi_file_rom.fs_name}.m3u" in body
+
+
+def test_download_standalone_m3u_with_chds(
+    client: TestClient,
+    access_token: str,
+    platform: Platform,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(zip_cache, "LIBRARY_BASE_PATH", str(tmp_path))
+    rom = make_rom(platform, "Game", fs_extension="m3u", fs_path="roms/psx")
+    playlist = tmp_path / rom.full_path
+    discs = playlist.parent / ".discs/Game"
+    discs.mkdir(parents=True)
+    for name in ("Disc 1.chd", "Disc 2.chd"):
+        (discs / name).write_bytes(b"disc")
+    playlist.write_text(".discs/Game/Disc 2.chd\n.discs/Game/Disc 1.chd\n")
+    file = db_rom_handler.add_rom_file(
+        RomFile(
+            rom_id=rom.id,
+            file_name=rom.fs_name,
+            file_path=rom.fs_path,
+            file_size_bytes=playlist.stat().st_size,
+        )
+    )
+
+    url = f"/api/roms/{rom.id}/content/{rom.fs_name}"
+    headers = {"Authorization": f"Bearer {access_token}"}
+    response = client.get(url, headers=headers)
+    assert response.status_code == status.HTTP_200_OK
+    assert response.headers["X-Archive-Files"] == "zip"
+    assert response.text.splitlines()[:2] == [
+        "- 4 /library/roms/psx/.discs/Game/Disc%202.chd Disc 2.chd",
+        "- 4 /library/roms/psx/.discs/Game/Disc%201.chd Disc 1.chd",
+    ]
+    assert _generated_playlist(response.text) == "Disc 2.chd\nDisc 1.chd\n"
+
+    head = client.head(url, headers=headers)
+    assert head.headers["Content-Type"] == "application/zip"
+    assert (
+        head.headers["Content-Disposition"] == response.headers["Content-Disposition"]
+    )
+
+    single = client.get(url, headers=headers, params={"file_ids": str(file.id)})
+    assert single.headers["X-Accel-Redirect"] == f"/library/{rom.full_path}"
 
 
 def test_download_selected_files_generates_playlist_beside_a_variant_one(

@@ -21,7 +21,7 @@ from typing import (
 from urllib.parse import quote
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
-from anyio import Path, open_file
+from anyio import Path, open_file, to_thread
 from fastapi import (
     Body,
     Depends,
@@ -204,6 +204,7 @@ from utils.zip_cache import (
     get_cache_key,
     get_cached_zip,
     resolve_cached_zip,
+    standalone_chd_playlist,
 )
 
 from .easyrpg import router as easyrpg_router
@@ -1541,6 +1542,27 @@ async def _negotiate_format(
     )
 
 
+async def _rom_download_entries(
+    rom: Rom, files: list[RomFile], file_ids: str | None, hidden_folder: bool
+) -> tuple[list[ZipFileEntry], bytes | None, str | None]:
+    if (
+        not file_ids
+        and len(files) == 1
+        and files[0].full_path == rom.full_path
+        and files[0].file_extension.lower() == "m3u"
+    ):
+        if playlist := await to_thread.run_sync(
+            standalone_chd_playlist, files[0].full_path
+        ):
+            entries, content = playlist
+            return entries, content, files[0].file_name
+
+    entries = [ZipFileEntry.from_rom_file(file, hidden_folder) for file in files]
+    if needs_generated_playlist(files):
+        return entries, generate_m3u_content(files, hidden_folder), None
+    return entries, None, None
+
+
 @protected_route(
     router.head,
     "/{id}/content/{file_name}",
@@ -1579,9 +1601,14 @@ async def head_rom_content(
     if negotiated := await _negotiate_format(request, rom, files, formats, start=False):
         return negotiated
 
+    hidden_folder = safe_str_to_bool(request.query_params.get("hidden_folder", ""))
+    entries, m3u_content, _ = await _rom_download_entries(
+        rom, files, file_ids, hidden_folder
+    )
+
     # Serve the file directly in development mode for emulatorjs
     if DEV_MODE:
-        if len(files) == 1:
+        if len(entries) == 1:
             file = files[0]
             rom_path = f"{LIBRARY_BASE_PATH}/{file.full_path}"
             if not await Path(rom_path).is_file():
@@ -1607,15 +1634,13 @@ async def head_rom_content(
         )
 
     # Otherwise proxy through nginx
-    if len(files) == 1:
+    if len(entries) == 1:
         return FileRedirectResponse(
             download_path=Path(f"/library/{files[0].full_path}"),
         )
 
-    hidden_folder = safe_str_to_bool(request.query_params.get("hidden_folder", ""))
-    entries = [ZipFileEntry.from_rom_file(f, hidden_folder) for f in files]
     namespace = str(rom.id)
-    cache_key = get_cache_key(namespace, entries, hidden_folder)
+    cache_key = get_cache_key(namespace, entries, hidden_folder, m3u_content)
     cached = get_cached_zip(namespace, cache_key)
     if cached:
         return Response(
@@ -1697,6 +1722,10 @@ async def get_rom_content(
         f"User {hl(current_username, color=BLUE)} is downloading {hl(rom.fs_name)}"
     )
 
+    entries, m3u_content, playlist_name = await _rom_download_entries(
+        rom, files, file_ids, hidden_folder
+    )
+
     def served(response: Response) -> Response:
         # Recorded once there's a response, so a fetch that failed isn't logged.
         # The marker is the client's word, so a player's fetch is still recorded.
@@ -1706,10 +1735,10 @@ async def get_rom_content(
             f"rom:{purpose}:{rom.id}:{file_ids or ''}",
             {
                 "file_name": (
-                    files[0].file_name if len(files) == 1 else f"{file_name}.zip"
+                    files[0].file_name if len(entries) == 1 else f"{file_name}.zip"
                 ),
                 "file_ids": [f.id for f in files] if file_ids else None,
-                "size_bytes": sum(f.file_size_bytes for f in files),
+                "size_bytes": sum(entry.file_size_bytes for entry in entries),
             },
             action=(
                 AuditAction.ROM_PLAYER_LOAD
@@ -1726,15 +1755,9 @@ async def get_rom_content(
             else negotiated
         )
 
-    m3u_content = (
-        generate_m3u_content(files, hidden_folder)
-        if needs_generated_playlist(files)
-        else None
-    )
-
     # Serve the file directly in development mode for emulatorjs
     if DEV_MODE:
-        if len(files) == 1:
+        if len(entries) == 1:
             file = files[0]
             rom_path = f"{LIBRARY_BASE_PATH}/{file.full_path}"
             if not await Path(rom_path).is_file():
@@ -1761,8 +1784,8 @@ async def get_rom_content(
 
             with ZipFile(zip_buffer, "w") as zip_file:
                 # Add content files
-                for file in files:
-                    file_path = f"{LIBRARY_BASE_PATH}/{file.full_path}"
+                for entry in entries:
+                    file_path = f"{LIBRARY_BASE_PATH}/{entry.full_path}"
                     try:
                         # Read entire file into memory
                         async with await open_file(file_path, "rb") as f:
@@ -1770,12 +1793,12 @@ async def get_rom_content(
 
                         # Create ZIP info with compression
                         zip_info = ZipInfo(
-                            filename=file.file_name_for_download(hidden_folder),
+                            filename=entry.download_name,
                             date_time=now.timetuple()[:6],
                         )
                         zip_info.external_attr = S_IFREG | 0o600
                         zip_info.compress_type = (
-                            ZIP_DEFLATED if file.file_size_bytes > 0 else ZIP_STORED
+                            ZIP_DEFLATED if entry.file_size_bytes > 0 else ZIP_STORED
                         )
 
                         # Write file to ZIP
@@ -1786,7 +1809,7 @@ async def get_rom_content(
                         raise
 
                 if m3u_content is not None:
-                    m3u_filename = f"{rom.fs_name}.m3u"
+                    m3u_filename = playlist_name or f"{rom.fs_name}.m3u"
                     m3u_info = ZipInfo(
                         filename=m3u_filename, date_time=now.timetuple()[:6]
                     )
@@ -1812,7 +1835,7 @@ async def get_rom_content(
         )
 
     # Otherwise proxy through nginx
-    if len(files) == 1:
+    if len(entries) == 1:
         return served(
             FileRedirectResponse(
                 download_path=Path(f"/library/{files[0].full_path}"),
@@ -1825,10 +1848,10 @@ async def get_rom_content(
     if range_header:
         redirect_path = await resolve_cached_zip(
             str(rom.id),
-            [ZipFileEntry.from_rom_file(f, hidden_folder) for f in files],
+            entries,
             hidden_folder=hidden_folder,
             m3u_content=m3u_content,
-            m3u_filename=None if m3u_content is None else f"{file_name}.m3u",
+            m3u_filename=playlist_name or f"{file_name}.m3u",
             log_label=f"ROM {rom.id}",
         )
         if redirect_path:
@@ -1842,11 +1865,11 @@ async def get_rom_content(
     content_lines = [
         ZipContentLine(
             crc32=None,  # The CRC hash stored for compressed files is for the uncompressed content
-            size_bytes=f.file_size_bytes,
-            encoded_location=quote(f"/library/{f.full_path}"),
-            filename=f.file_name_for_download(hidden_folder),
+            size_bytes=entry.file_size_bytes,
+            encoded_location=quote(f"/library/{entry.full_path}"),
+            filename=entry.download_name,
         )
-        for f in files
+        for entry in entries
     ]
 
     if m3u_content is not None:
@@ -1855,7 +1878,7 @@ async def get_rom_content(
             crc32=crc32_to_hex(binascii.crc32(m3u_content)),
             size_bytes=len(m3u_content),
             encoded_location=f"/decode?value={m3u_base64_content}",
-            filename=f"{file_name}.m3u",
+            filename=playlist_name or f"{file_name}.m3u",
         )
         content_lines.append(m3u_line)
 

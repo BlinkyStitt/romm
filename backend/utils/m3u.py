@@ -67,18 +67,25 @@ def _disc_order(file: RomFile) -> tuple[bool, int, str]:
     return (number is None, number or 0, file.file_name)
 
 
-def _playlist_entries(m3u_path: Path) -> list[list[Path]] | None:
-    """Each disc line's possible paths, literal first since a POSIX name may
-    hold the backslashes Windows playlists separate folders with."""
+def playlist_lines(m3u_path: Path) -> list[str] | None:
+    """Read the non-comment entries of a local playlist."""
     try:
         lines = m3u_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return None
+    return [
+        entry for line in lines if (entry := line.strip()) and not entry.startswith("#")
+    ]
+
+
+def _playlist_entries(m3u_path: Path) -> list[list[Path]] | None:
+    """Each disc line's possible paths, literal first since a POSIX name may
+    hold the backslashes Windows playlists separate folders with."""
+    lines = playlist_lines(m3u_path)
+    if lines is None:
+        return None
     entries = []
-    for line in lines:
-        entry = line.strip()
-        if not entry or entry.startswith("#"):
-            continue
+    for entry in lines:
         candidates = [entry]
         if "\\" in entry:
             candidates.append(entry.replace("\\", "/"))
