@@ -146,7 +146,7 @@ jobs:
           cd backend
           # GitHub-hosted Linux runners have 4 vCPUs; run one worker per core.
           # --cov=.. makes report paths repo-relative (backend/...), as code coverage expects.
-          uv run pytest -n 4 -vv --maxfail=10 --junitxml=pytest-report.xml --cov=.. --cov-report xml:coverage.xml --cov-config=.coveragerc .
+          uv run pytest -n 4 -vv --maxfail=1 --junitxml=pytest-report.xml --cov=.. --cov-report xml:coverage.xml --cov-config=.coveragerc .
 
       # Every leg covers the same code, so one report is enough. Fork PRs can't upload.
       - name: Upload coverage report artifact
