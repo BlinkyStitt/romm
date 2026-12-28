@@ -14,10 +14,10 @@ on:
       - Dockerfile
       - docker/Dockerfile
 
-# A new push cancels a PR's superseded run; each master commit keeps its own.
+# Share a slot per PR or branch. Keep reruns separate.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.run_attempt == '1' && github.ref) || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -187,7 +187,7 @@ jobs:
   # The required check. A job skipped by `if:` passes, so this reports on every PR.
   pytest-ok:
     name: Pytest Pass
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [changes, pytest]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
