@@ -124,7 +124,8 @@
       "@vitest/browser": "$vitest",
       "@vitest/runner": "$vitest",
       "@vitest/browser-playwright": "$@vitest/browser-playwright"
-    }
+    },
+    "ws": "^8.23.4"
   },
   "engines": {
     "node": ">=26.15.1 <27",
